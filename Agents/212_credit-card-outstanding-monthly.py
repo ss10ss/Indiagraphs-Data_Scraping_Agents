@@ -108,7 +108,13 @@ def navigate_to_table(driver, wait):
     driver.save_screenshot("step1_publications_page.png")
 
     print("Clicking 'RBI Bulletin' link...")
-    bulletin_link = wait.until(EC.element_to_be_clickable((By.XPATH, "//a[normalize-space(text())='RBI Bulletin']")))
+    # Matched by href (not just text) to avoid accidentally grabbing the
+    # hidden duplicate "RBI Bulletin" link inside the top navbar's
+    # "Publications" dropdown, which has a different/relative href and is
+    # not clickable until that dropdown is hovered/open.
+    bulletin_link = wait.until(EC.element_to_be_clickable(
+        (By.XPATH, "//a[@href='BS_ViewBulletin.aspx' and normalize-space(text())='RBI Bulletin']")
+    ))
     try:
         bulletin_link.click()
     except Exception:
@@ -117,8 +123,12 @@ def navigate_to_table(driver, wait):
     driver.save_screenshot("step2_bulletin_listing.png")
 
     print("Locating 'Deployment of Gross Bank Credit by Major Sectors' link...")
+    # The link text on the bulletin page is prefixed with a running item
+    # number (e.g. "15. Deployment of Gross Bank Credit by Major Sectors"),
+    # so this is matched with contains() rather than an exact match, and
+    # additionally scoped to class="link2" as seen on the actual page.
     sector_link = wait.until(EC.element_to_be_clickable(
-        (By.XPATH, "//a[contains(normalize-space(text()), 'Deployment of Gross Bank Credit by Major Sectors')]")
+        (By.XPATH, "//a[contains(@class, 'link2') and contains(normalize-space(text()), 'Deployment of Gross Bank Credit by Major Sectors')]")
     ))
     try:
         sector_link.click()
