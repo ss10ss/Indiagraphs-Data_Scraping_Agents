@@ -148,28 +148,30 @@ def get_current_year_and_month_subheaders(driver):
     both belong to the current year and both get scraped per the given
     instructions).
     """
-    table_root = ("//table[.//td[contains(normalize-space(text()), '" + ROW_MATCH_TEXT + "')]]")
-
-    # Row 1: identified by the 'Mar.' cell unique to this header row.
-    row1 = driver.find_element(
+    table = driver.find_element(
         By.XPATH,
-        f"{table_root}//tr[td[contains(normalize-space(.), 'Mar.')]]"
+        "//table[.//td[contains(normalize-space(.), '" + ROW_MATCH_TEXT + "')]]"
     )
-    row1_cells = row1.find_elements(By.TAG_NAME, "td")
-    row1_texts = [(c.text or "").strip() for c in row1_cells]
-    print(f"Header Row 1 cells: {row1_texts}")
+    all_cells = table.find_elements(By.TAG_NAME, "td")
+    all_texts = [(c.text or "").strip() for c in all_cells]
 
-    # Row 2: the very next header row after Row 1.
-    row2 = row1.find_element(By.XPATH, "following-sibling::tr[1]")
-    row2_cells = row2.find_elements(By.TAG_NAME, "td")
-    row2_texts = [(c.text or "").strip() for c in row2_cells]
-    print(f"Header Row 2 cells: {row2_texts}")
+    # The individual small header <td> cells (each holding one <span class="head">)
+    # appear early among all_cells, in this fixed order:
+    # 'Sector', 'Outstanding as on', 'Growth (%)',
+    # 'Mar. 31, 2026', '2025', '2026', 'Financial year so far', 'Y-o-Y',
+    # 'Sep. 19', 'Aug. 31', 'Sep. 30', '2026-27', '2026', '1','2','3','4','5','6', ...data rows
+    current_year = None
+    month_subheaders = []
+    for i, txt in enumerate(all_texts):
+        if txt == "Mar. 31, 2026" or re.match(r"^Mar\.\s*31,\s*\d{4}$", txt):
+            # next 4 small cells: '2025', '2026', 'Financial year so far', 'Y-o-Y'
+            current_year = all_texts[i + 2]
+            # following group: 'Sep. 19'(i+5), 'Aug. 31'(i+6), 'Sep. 30'(i+7), '2026-27', '2026'
+            month_subheaders = [all_texts[i + 6], all_texts[i + 7]]
+            break
 
-    if len(row1_texts) < 3 or len(row2_texts) < 3:
-        return None, []
-
-    current_year = row1_texts[2]
-    month_subheaders = row2_texts[1:3]
+    print(f"Parsed current_year: {current_year}")
+    print(f"Parsed month_subheaders: {month_subheaders}")
     return current_year, month_subheaders
 
 
