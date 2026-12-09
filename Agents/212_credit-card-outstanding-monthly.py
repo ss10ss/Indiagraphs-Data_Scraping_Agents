@@ -1,1 +1,338 @@
+import time
+import re
+import sys
+import calendar
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from webdriver_manager.chrome import ChromeDriverManager
+from supabase import create_client, Client
+import os
 
+# =====================================================================
+# CONFIGURATION: Target Tables & Dataset Specs
+# =====================================================================
+CHECK_TABLE = "data_points"
+DRAFT_TABLE = "data_points_draft"
+MONTHLY_DATASET_ID = 212
+MAX_NAV_ATTEMPTS = 3
+
+ROW_MATCH_TEXT = "Credit Card Outstanding"
+# =====================================================================
+
+# Supabase Credentials
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "YOUR_SUPABASE_URL")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "YOUR_SUPABASE_KEY")
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+# Chrome Options Setup
+chrome_options = Options()
+chrome_options.add_argument("--headless=new")
+chrome_options.add_argument("--no-sandbox")
+chrome_options.add_argument("--disable-dev-shm-usage")
+chrome_options.add_argument("--disable-gpu")
+chrome_options.page_load_strategy = 'eager'
+
+chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+chrome_options.add_experimental_option("useAutomationExtension", False)
+
+chrome_options.add_argument("--window-size=1366,768")
+chrome_options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
+def create_driver():
+    d = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=chrome_options)
+    d.set_page_load_timeout(90)
+    w = WebDriverWait(d, 60)
+    return d, w
+
+
+def parse_monthly_dates(period_label):
+    """
+    Handles the format: 'Aug 2026' -> (2026-08-01, 2026-08-31)
+    """
+    try:
+        parts = period_label.strip().split()
+        if len(parts) != 2:
+            return None, None
+
+        month_str, year_str = parts[0].title(), parts[1]
+        month_modules = {v: k for k, v in enumerate(calendar.month_abbr)}
+        month_num = month_modules.get(month_str[:3])
+
+        if not month_num:
+            return None, None
+
+        year = int(year_str)
+        start_date = f"{year}-{month_num:02d}-01"
+        last_day = calendar.monthrange(year, month_num)[1]
+        end_date = f"{year}-{month_num:02d}-{last_day:02d}"
+
+        return start_date, end_date
+    except Exception as e:
+        print(f"Error parsing monthly date: {e}")
+        return None, None
+
+
+def period_exists(table_name, dataset_id, period_label):
+    """
+    Checks whether a period_label exists in a table - a direct match, plus a
+    safe fallback that normalizes en-dash/hyphen differences.
+    """
+    response = supabase.table(table_name).select("period_label").eq("dataset_id", dataset_id).eq("period_label", period_label).execute()
+    if len(response.data) > 0:
+        return True
+
+    all_records = supabase.table(table_name).select("period_label").eq("dataset_id", dataset_id).execute()
+    normalized_target = period_label.replace("–", "-").strip()
+    for rec in all_records.data:
+        db_label = rec.get("period_label", "").replace("–", "-").strip()
+        if db_label == normalized_target:
+            return True
+    return False
+
+
+def navigate_to_table(driver, wait):
+    """
+    Full flow: Publications page -> RBI Bulletin -> latest bulletin's
+    "Deployment of Gross Bank Credit by Major Sectors" page.
+    Raises an Exception on failure at any step (caller handles the retry).
+    """
+    print("Opening Publications page...")
+    driver.get("https://www.rbi.org.in/Scripts/Publications.aspx?publication=Monthly")
+    time.sleep(8)
+    driver.save_screenshot("step1_publications_page.png")
+
+    print("Clicking 'RBI Bulletin' link...")
+    bulletin_link = wait.until(EC.element_to_be_clickable((By.XPATH, "//a[normalize-space(text())='RBI Bulletin']")))
+    try:
+        bulletin_link.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", bulletin_link)
+    time.sleep(8)
+    driver.save_screenshot("step2_bulletin_listing.png")
+
+    print("Locating 'Deployment of Gross Bank Credit by Major Sectors' link...")
+    sector_link = wait.until(EC.element_to_be_clickable(
+        (By.XPATH, "//a[contains(normalize-space(text()), 'Deployment of Gross Bank Credit by Major Sectors')]")
+    ))
+    try:
+        sector_link.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", sector_link)
+    time.sleep(8)
+    driver.save_screenshot("step3_sector_table_page.png")
+
+    print("Waiting for table elements to be validated...")
+    wait.until(EC.presence_of_element_located(
+        (By.XPATH, f"//td[contains(normalize-space(text()), '{ROW_MATCH_TEXT}')]")
+    ))
+    print("SUCCESS: Table loaded, target row found.")
+
+
+def get_header_years(driver):
+    """
+    Reads the top group-header row cells that carry the calendar years
+    (e.g. '2025', '2026') spanning the dated sub-columns, in left-to-right
+    order, from the 'Outstanding as on' section of the table.
+    Returns a list of year strings aligned to the dated sub-columns
+    (excluding the first 'Mar. 31, <FY-end-year>' column).
+    """
+    year_cells = driver.find_elements(
+        By.XPATH,
+        "//table[.//td[contains(normalize-space(text()), 'Credit Card Outstanding')]]"
+        "//tr[.//th[contains(normalize-space(text()), '20')] or .//td[contains(normalize-space(text()), '20')]]"
+    )
+    years = []
+    for cell in year_cells:
+        text = (cell.text or "").strip()
+        match = re.fullmatch(r"20\d{2}", text)
+        if match:
+            years.append(text)
+    return years
+
+
+def get_date_subheaders(driver):
+    """
+    Reads the sub-header row cells with the actual dated columns, e.g.
+    'Mar. 31, 2026', 'Sep. 19', 'Aug. 31', 'Sep. 30'.
+    """
+    header_row_candidates = driver.find_elements(
+        By.XPATH,
+        "//table[.//td[contains(normalize-space(text()), 'Credit Card Outstanding')]]//tr"
+    )
+    subheaders = []
+    for row in header_row_candidates:
+        cells = row.find_elements(By.XPATH, "./th | ./td")
+        texts = [(c.text or "").strip() for c in cells]
+        if any(re.search(r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.?\s*\d{1,2}", t) for t in texts):
+            subheaders = texts
+            break
+    return subheaders
+
+
+def extract_row_values(driver):
+    """
+    Locates the Credit Card Outstanding row and returns its <td> cell texts,
+    in order, excluding the first (label) cell.
+    """
+    row = driver.find_element(
+        By.XPATH,
+        f"//tr[td[contains(normalize-space(text()), '{ROW_MATCH_TEXT}')]]"
+    )
+    cells = row.find_elements(By.TAG_NAME, "td")
+    values = [(c.text or "").strip() for c in cells[1:]]
+    return values
+
+
+driver, wait = create_driver()
+
+try:
+    # ---- Run the full navigation flow with retries ----
+    navigation_success = False
+    for attempt in range(1, MAX_NAV_ATTEMPTS + 1):
+        try:
+            print(f"\n--- Navigation attempt {attempt}/{MAX_NAV_ATTEMPTS} ---")
+            navigate_to_table(driver, wait)
+            navigation_success = True
+            break
+        except Exception as e:
+            print(f"Error during navigation attempt {attempt}: {e}")
+            try:
+                driver.save_screenshot(f"step_fail_attempt{attempt}.png")
+            except Exception:
+                pass
+            if attempt == MAX_NAV_ATTEMPTS:
+                break
+            try:
+                driver.quit()
+            except Exception:
+                pass
+            time.sleep(10)
+            driver, wait = create_driver()
+
+    if not navigation_success:
+        print("CRITICAL: All navigation attempts failed.")
+        sys.exit(1)
+
+    # =====================================================================
+    # Credit Card Outstanding (dataset_id 212) - only the 2 "current year"
+    # dated sub-columns under the last calendar-year group header are
+    # scraped each run (e.g. 'Aug. 31' and 'Sep. 30' under '2026').
+    # =====================================================================
+    print(f"\n=== Processing Credit Card Outstanding (dataset_id {MONTHLY_DATASET_ID}) ===")
+
+    subheaders = get_date_subheaders(driver)
+    print(f"Date sub-headers found: {subheaders}")
+
+    row_values = extract_row_values(driver)
+    print(f"Row values found: {row_values}")
+
+    # Expected sub-header layout (per the known table structure):
+    # [0] Mar. 31, <FY end year>   -> skip (year-end anchor, not a monthly point)
+    # [1] <date> (previous year)   -> skip (previous calendar year, not current)
+    # [2] <date> (current year, month N-1) -> SCRAPE
+    # [3] <date> (current year, month N)   -> SCRAPE
+    # [4] Financial year so far (%) -> skip (growth %, not a value)
+    # [5] Y-o-Y (%)                  -> skip (growth %, not a value)
+    if len(subheaders) < 4 or len(row_values) < 4:
+        print("CRITICAL: Could not find the expected 4+ dated/growth columns. Aborting scrape.")
+        sys.exit(1)
+
+    # The two "current year" dated columns are at index 2 and 3.
+    target_indices = [2, 3]
+    current_year = None
+
+    # Try to resolve the current year from the group header row; fall back
+    # to parsing it from context if that fails.
+    years = get_header_years(driver)
+    print(f"Group header years found: {years}")
+    if years:
+        current_year = years[-1]  # last (rightmost) year group = current year
+    else:
+        print("CRITICAL: Could not determine the current year from group headers. Aborting scrape.")
+        sys.exit(1)
+
+    month_items = []
+    for idx in target_indices:
+        date_label = subheaders[idx]  # e.g. 'Aug. 31' or 'Sep. 30'
+        value_raw = row_values[idx]   # e.g. '299201'
+
+        month_match = re.match(r"([A-Za-z]{3,})\.?\s*\d{1,2}", date_label)
+        if not month_match:
+            print(f"Skip: could not parse month from sub-header '{date_label}'.")
+            continue
+
+        month_abbr_raw = month_match.group(1)[:3].title()
+        period_label = f"{month_abbr_raw} {current_year}"
+
+        if not value_raw or value_raw == "-":
+            print(f"Skip: '{period_label}' has no value ('{value_raw}').")
+            continue
+
+        try:
+            value = float(value_raw.replace(',', '').strip())
+        except Exception:
+            print(f"Skip: could not parse value '{value_raw}' for '{period_label}'.")
+            continue
+
+        month_items.append({"period_label": period_label, "value": value})
+
+    print(f"Months to process: {month_items}")
+
+    monthly_valid_count = 0
+    monthly_failed = []
+    for item in month_items:
+        try:
+            period_label = item["period_label"]
+            value = item["value"]
+
+            print(f"\nProcessing Monthly -> Month: {period_label}, Value: {value}")
+
+            if period_exists(CHECK_TABLE, MONTHLY_DATASET_ID, period_label):
+                print(f"Skip: '{period_label}' already exists in '{CHECK_TABLE}'.")
+                continue
+            if period_exists(DRAFT_TABLE, MONTHLY_DATASET_ID, period_label):
+                print(f"Skip: '{period_label}' already exists in '{DRAFT_TABLE}'.")
+                continue
+
+            print(f"'{period_label}' is absent from both tables. Inserting new record into '{DRAFT_TABLE}'...")
+            period_start, period_end = parse_monthly_dates(period_label)
+
+            data_to_insert = {
+                "dataset_id": MONTHLY_DATASET_ID,
+                "period_type": "MONTH",
+                "period_label": period_label,
+                "period_start": period_start,
+                "period_end": period_end,
+                "value": value,
+                "is_active": False,
+                "created_by": "c7dcaab6-1312-4d08-8b39-d327827d885f"
+            }
+            supabase.table(DRAFT_TABLE).insert(data_to_insert).execute()
+            monthly_valid_count += 1
+            print(f"SUCCESS: New data for {period_label} inserted into '{DRAFT_TABLE}'.")
+
+        except Exception as row_err:
+            print(f"Row operation error: {row_err}")
+            monthly_failed.append({"period_label": item.get("period_label", "unknown"), "error": str(row_err)})
+            continue
+
+    print(f"\nMonthly scraping complete! {monthly_valid_count} new row(s) inserted.")
+
+    if monthly_failed:
+        print(f"\nWARNING: {len(monthly_failed)} row(s) failed while processing:")
+        for f in monthly_failed:
+            print(f"  - {f['period_label']}: {f['error']}")
+        sys.exit(1)
+
+finally:
+    try:
+        driver.quit()
+    except Exception:
+        pass
+    print("Browser closed.")
