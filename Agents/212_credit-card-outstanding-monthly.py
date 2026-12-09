@@ -146,58 +146,44 @@ def navigate_to_table(driver, wait):
 
 def get_current_year_and_month_subheaders(driver):
     """
-    Reads the table's two-row header block and returns:
-      - current_year: the calendar year text from the group-header row's
-        colspan="2" cell (e.g. '2026'), which spans the two dated
-        sub-columns for the current year.
-      - month_subheaders: the two dated sub-header texts under that
-        colspan="2" group (e.g. ['Aug. 31', 'Sep. 30']).
+    Reads the table's exact two header <tr> rows and returns:
+      - current_year: the calendar year text, e.g. '2026'
+      - month_subheaders: the two dated sub-header texts, e.g.
+        ['Aug. 31', 'Sep. 30']
 
-    Real DOM structure (confirmed from the live page):
-      Row 1 (group headers, 5 <td>):
-        [0] 'Mar. 31, 2026' (rowspan=2)
-        [1] '2025'          (single year, previous)
-        [2] '2026'          (colspan=2, current year - the one we want)
-        [3] 'Financial year so far'
-        [4] 'Y-o-Y'
-      Row 2 (sub headers, 5 <td>, the rowspan=2 cell from Row 1 does NOT
-      repeat here):
-        [0] 'Sep. 19'   -> under Row 1's '2025'
-        [1] 'Aug. 31'   -> under Row 1's '2026' (colspan=2), 1st of 2
-        [2] 'Sep. 30'   -> under Row 1's '2026' (colspan=2), 2nd of 2
-        [3] '2026-27'   -> under 'Financial year so far'
-        [4] '2026'      -> under 'Y-o-Y'
+    Fixed structure (as given), 5 <td> in each header row:
+      Row 1: ['Mar. 31, 2026', '2025', '2026', 'Financial year so far', 'Y-o-Y']
+                  [0]            [1]    [2]            [3]               [4]
+      Row 2: ['Sep. 19', 'Aug. 31', 'Sep. 30', '2026-27', '2026']
+                  [0]        [1]        [2]        [3]       [4]
 
-    The colspan="2" cell in Row 1 is always the current-year group (it is
-    the only multi-column group among the dated columns), so it is located
-    directly via its colspan attribute rather than by position, making this
-    resilient to the exact column count/order as long as that structural
-    pattern holds.
+    Row 1 is matched by its unique 'Mar.' text (only header row with it);
+    Row 2 is matched by its unique 'Sep. 19' / 'Sep.' prefix pattern as the
+    row directly following Row 1. current_year = Row 1 index 2.
+    month_subheaders = Row 2 index 1 and 2.
     """
     table_root = ("//table[.//td[contains(normalize-space(text()), '" + ROW_MATCH_TEXT + "')]]")
 
-    # Row 1: the group-header row containing the colspan="2" current-year cell.
-    current_year_cell = driver.find_element(
+    # Row 1: identified by the 'Mar.' cell unique to this header row.
+    row1 = driver.find_element(
         By.XPATH,
-        f"{table_root}//tr[td[@colspan='2']]/td[@colspan='2']"
+        f"{table_root}//tr[td[contains(normalize-space(text()), 'Mar.')]]"
     )
-    current_year = (current_year_cell.text or "").strip()
+    row1_cells = row1.find_elements(By.TAG_NAME, "td")
+    row1_texts = [(c.text or "").strip() for c in row1_cells]
+    print(f"Header Row 1 cells: {row1_texts}")
 
-    # That row's index among all rows in the table, so we can grab the very
-    # next row (Row 2, the sub-header row) regardless of absolute position.
-    group_header_row = driver.find_element(By.XPATH, f"{table_root}//tr[td[@colspan='2']]")
-    sub_header_row = group_header_row.find_element(By.XPATH, "following-sibling::tr[1]")
-    sub_header_cells = sub_header_row.find_elements(By.TAG_NAME, "td")
-    sub_header_texts = [(c.text or "").strip() for c in sub_header_cells]
+    # Row 2: the very next header row after Row 1.
+    row2 = row1.find_element(By.XPATH, "following-sibling::tr[1]")
+    row2_cells = row2.find_elements(By.TAG_NAME, "td")
+    row2_texts = [(c.text or "").strip() for c in row2_cells]
+    print(f"Header Row 2 cells: {row2_texts}")
 
-    # The current year's two dated sub-columns are the 2nd and 3rd cells
-    # in the sub-header row (index 1 and 2), per the confirmed structure:
-    # [0]=Sep.19 (prev year), [1]=Aug.31 (current year, col A),
-    # [2]=Sep.30 (current year, col B), [3]=FY so far, [4]=Y-o-Y.
-    if len(sub_header_texts) < 3:
-        return current_year, []
+    if len(row1_texts) < 3 or len(row2_texts) < 3:
+        return None, []
 
-    month_subheaders = sub_header_texts[1:3]
+    current_year = row1_texts[2]
+    month_subheaders = row2_texts[1:3]
     return current_year, month_subheaders
 
 
