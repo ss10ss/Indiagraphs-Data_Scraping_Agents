@@ -153,7 +153,7 @@ def get_current_year_and_month_subheaders(driver):
     # Row 1: identified by the 'Mar.' cell unique to this header row.
     row1 = driver.find_element(
         By.XPATH,
-        f"{table_root}//tr[td[contains(normalize-space(text()), 'Mar.')]]"
+        f"{table_root}//tr[td[contains(normalize-space(.), 'Mar.')]]"
     )
     row1_cells = row1.find_elements(By.TAG_NAME, "td")
     row1_texts = [(c.text or "").strip() for c in row1_cells]
