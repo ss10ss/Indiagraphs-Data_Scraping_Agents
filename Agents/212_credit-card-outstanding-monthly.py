@@ -98,35 +98,17 @@ def period_exists(table_name, dataset_id, period_label):
 
 def navigate_to_table(driver, wait):
     """
-    Full flow: Publications page -> RBI Bulletin -> latest bulletin's
-    "Deployment of Gross Bank Credit by Major Sectors" page.
+    Step 1: open the RBI Bulletin page directly.
+    Step 2: click the "Deployment of Gross Bank Credit by Major Sectors" link.
+    Step 3/4: wait for the table/target row to load on the resulting page.
     Raises an Exception on failure at any step (caller handles the retry).
     """
-    print("Opening Publications page...")
-    driver.get("https://www.rbi.org.in/Scripts/Publications.aspx?publication=Monthly")
+    print("Step 1: Opening RBI Bulletin page...")
+    driver.get("https://www.rbi.org.in/Scripts/BS_ViewBulletin.aspx")
     time.sleep(8)
-    driver.save_screenshot("step1_publications_page.png")
+    driver.save_screenshot("step1_bulletin_listing.png")
 
-    print("Clicking 'RBI Bulletin' link...")
-    # Matched by href (not just text) to avoid accidentally grabbing the
-    # hidden duplicate "RBI Bulletin" link inside the top navbar's
-    # "Publications" dropdown, which has a different/relative href and is
-    # not clickable until that dropdown is hovered/open.
-    bulletin_link = wait.until(EC.element_to_be_clickable(
-        (By.XPATH, "//a[@href='BS_ViewBulletin.aspx' and normalize-space(text())='RBI Bulletin']")
-    ))
-    try:
-        bulletin_link.click()
-    except Exception:
-        driver.execute_script("arguments[0].click();", bulletin_link)
-    time.sleep(8)
-    driver.save_screenshot("step2_bulletin_listing.png")
-
-    print("Locating 'Deployment of Gross Bank Credit by Major Sectors' link...")
-    # The link text on the bulletin page is prefixed with a running item
-    # number (e.g. "15. Deployment of Gross Bank Credit by Major Sectors"),
-    # so this is matched with contains() rather than an exact match, and
-    # additionally scoped to class="link2" as seen on the actual page.
+    print("Step 2: Locating 'Deployment of Gross Bank Credit by Major Sectors' link...")
     sector_link = wait.until(EC.element_to_be_clickable(
         (By.XPATH, "//a[contains(@class, 'link2') and contains(normalize-space(text()), 'Deployment of Gross Bank Credit by Major Sectors')]")
     ))
@@ -135,9 +117,9 @@ def navigate_to_table(driver, wait):
     except Exception:
         driver.execute_script("arguments[0].click();", sector_link)
     time.sleep(8)
-    driver.save_screenshot("step3_sector_table_page.png")
+    driver.save_screenshot("step2_sector_table_page.png")
 
-    print("Waiting for table elements to be validated...")
+    print("Step 3/4: Waiting for table elements to be validated...")
     wait.until(EC.presence_of_element_located(
         (By.XPATH, f"//td[contains(normalize-space(text()), '{ROW_MATCH_TEXT}')]")
     ))
@@ -158,9 +140,13 @@ def get_current_year_and_month_subheaders(driver):
                   [0]        [1]        [2]        [3]       [4]
 
     Row 1 is matched by its unique 'Mar.' text (only header row with it);
-    Row 2 is matched by its unique 'Sep. 19' / 'Sep.' prefix pattern as the
-    row directly following Row 1. current_year = Row 1 index 2.
-    month_subheaders = Row 2 index 1 and 2.
+    Row 2 is matched as the row directly following Row 1.
+    current_year = Row 1 index 2 (the latest/current year - the one with
+    colspan="2", i.e. two dated sub-columns under it).
+    month_subheaders = Row 2 index 1 and 2 (the two sub-columns under the
+    current year: first is the previous month, second is the latest month;
+    both belong to the current year and both get scraped per the given
+    instructions).
     """
     table_root = ("//table[.//td[contains(normalize-space(text()), '" + ROW_MATCH_TEXT + "')]]")
 
@@ -191,6 +177,13 @@ def extract_row_values(driver):
     """
     Locates the Credit Card Outstanding row and returns its <td> cell texts,
     in order, excluding the first (label) cell.
+    Expected layout (6 values after the label):
+      [0] Mar. 31, <FY end year>
+      [1] <value> (previous year, Sep.19)
+      [2] <value> (current year, 1st dated sub-column)
+      [3] <value> (current year, 2nd dated sub-column)
+      [4] Financial year so far (%)
+      [5] Y-o-Y (%)
     """
     row = driver.find_element(
         By.XPATH,
@@ -233,31 +226,23 @@ try:
 
     # =====================================================================
     # Credit Card Outstanding (dataset_id 212) - only the 2 "current year"
-    # dated sub-columns under the last calendar-year group header are
-    # scraped each run (e.g. 'Aug. 31' and 'Sep. 30' under '2026').
+    # dated sub-columns (columns 3 and 4 of the data row) are scraped each
+    # run, e.g. 'Aug. 31' -> 'Aug 2026' and 'Sep. 30' -> 'Sep 2026'.
     # =====================================================================
     print(f"\n=== Processing Credit Card Outstanding (dataset_id {MONTHLY_DATASET_ID}) ===")
 
     current_year, month_subheaders = get_current_year_and_month_subheaders(driver)
-    print(f"Current year (from colspan=2 group header): {current_year}")
-    print(f"Current-year month sub-headers: {month_subheaders}")
+    print(f"Current year (Header Row 1, index 2): {current_year}")
+    print(f"Current-year month sub-headers (Header Row 2, index 1 & 2): {month_subheaders}")
 
     row_values = extract_row_values(driver)
     print(f"Row values found: {row_values}")
 
-    # Data row layout (confirmed from the real DOM, 6 <td> after the label):
-    # [0] Mar. 31, <FY end year>   -> skip (year-end anchor, not a monthly point)
-    # [1] <value> (previous year, Sep.19)  -> skip (previous calendar year)
-    # [2] <value> (current year, month A)  -> SCRAPE (aligns with month_subheaders[0])
-    # [3] <value> (current year, month B)  -> SCRAPE (aligns with month_subheaders[1])
-    # [4] Financial year so far (%) -> skip (growth %, not a value)
-    # [5] Y-o-Y (%)                  -> skip (growth %, not a value)
     if not current_year or len(month_subheaders) < 2 or len(row_values) < 4:
         print("CRITICAL: Could not resolve the current year and its two dated sub-columns. Aborting scrape.")
         sys.exit(1)
 
-    # The two "current year" dated values are at index 2 and 3 of row_values,
-    # aligned respectively with month_subheaders[0] and month_subheaders[1].
+    # Columns 3 and 4 of the data row (index 2 and 3 after removing the label).
     target_indices = [2, 3]
 
     month_items = []
