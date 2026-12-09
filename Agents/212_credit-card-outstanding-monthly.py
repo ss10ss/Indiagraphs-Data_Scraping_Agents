@@ -144,45 +144,61 @@ def navigate_to_table(driver, wait):
     print("SUCCESS: Table loaded, target row found.")
 
 
-def get_header_years(driver):
+def get_current_year_and_month_subheaders(driver):
     """
-    Reads the top group-header row cells that carry the calendar years
-    (e.g. '2025', '2026') spanning the dated sub-columns, in left-to-right
-    order, from the 'Outstanding as on' section of the table.
-    Returns a list of year strings aligned to the dated sub-columns
-    (excluding the first 'Mar. 31, <FY-end-year>' column).
-    """
-    year_cells = driver.find_elements(
-        By.XPATH,
-        "//table[.//td[contains(normalize-space(text()), 'Credit Card Outstanding')]]"
-        "//tr[.//th[contains(normalize-space(text()), '20')] or .//td[contains(normalize-space(text()), '20')]]"
-    )
-    years = []
-    for cell in year_cells:
-        text = (cell.text or "").strip()
-        match = re.fullmatch(r"20\d{2}", text)
-        if match:
-            years.append(text)
-    return years
+    Reads the table's two-row header block and returns:
+      - current_year: the calendar year text from the group-header row's
+        colspan="2" cell (e.g. '2026'), which spans the two dated
+        sub-columns for the current year.
+      - month_subheaders: the two dated sub-header texts under that
+        colspan="2" group (e.g. ['Aug. 31', 'Sep. 30']).
 
+    Real DOM structure (confirmed from the live page):
+      Row 1 (group headers, 5 <td>):
+        [0] 'Mar. 31, 2026' (rowspan=2)
+        [1] '2025'          (single year, previous)
+        [2] '2026'          (colspan=2, current year - the one we want)
+        [3] 'Financial year so far'
+        [4] 'Y-o-Y'
+      Row 2 (sub headers, 5 <td>, the rowspan=2 cell from Row 1 does NOT
+      repeat here):
+        [0] 'Sep. 19'   -> under Row 1's '2025'
+        [1] 'Aug. 31'   -> under Row 1's '2026' (colspan=2), 1st of 2
+        [2] 'Sep. 30'   -> under Row 1's '2026' (colspan=2), 2nd of 2
+        [3] '2026-27'   -> under 'Financial year so far'
+        [4] '2026'      -> under 'Y-o-Y'
 
-def get_date_subheaders(driver):
+    The colspan="2" cell in Row 1 is always the current-year group (it is
+    the only multi-column group among the dated columns), so it is located
+    directly via its colspan attribute rather than by position, making this
+    resilient to the exact column count/order as long as that structural
+    pattern holds.
     """
-    Reads the sub-header row cells with the actual dated columns, e.g.
-    'Mar. 31, 2026', 'Sep. 19', 'Aug. 31', 'Sep. 30'.
-    """
-    header_row_candidates = driver.find_elements(
+    table_root = ("//table[.//td[contains(normalize-space(text()), '" + ROW_MATCH_TEXT + "')]]")
+
+    # Row 1: the group-header row containing the colspan="2" current-year cell.
+    current_year_cell = driver.find_element(
         By.XPATH,
-        "//table[.//td[contains(normalize-space(text()), 'Credit Card Outstanding')]]//tr"
+        f"{table_root}//tr[td[@colspan='2']]/td[@colspan='2']"
     )
-    subheaders = []
-    for row in header_row_candidates:
-        cells = row.find_elements(By.XPATH, "./th | ./td")
-        texts = [(c.text or "").strip() for c in cells]
-        if any(re.search(r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.?\s*\d{1,2}", t) for t in texts):
-            subheaders = texts
-            break
-    return subheaders
+    current_year = (current_year_cell.text or "").strip()
+
+    # That row's index among all rows in the table, so we can grab the very
+    # next row (Row 2, the sub-header row) regardless of absolute position.
+    group_header_row = driver.find_element(By.XPATH, f"{table_root}//tr[td[@colspan='2']]")
+    sub_header_row = group_header_row.find_element(By.XPATH, "following-sibling::tr[1]")
+    sub_header_cells = sub_header_row.find_elements(By.TAG_NAME, "td")
+    sub_header_texts = [(c.text or "").strip() for c in sub_header_cells]
+
+    # The current year's two dated sub-columns are the 2nd and 3rd cells
+    # in the sub-header row (index 1 and 2), per the confirmed structure:
+    # [0]=Sep.19 (prev year), [1]=Aug.31 (current year, col A),
+    # [2]=Sep.30 (current year, col B), [3]=FY so far, [4]=Y-o-Y.
+    if len(sub_header_texts) < 3:
+        return current_year, []
+
+    month_subheaders = sub_header_texts[1:3]
+    return current_year, month_subheaders
 
 
 def extract_row_values(driver):
@@ -236,41 +252,32 @@ try:
     # =====================================================================
     print(f"\n=== Processing Credit Card Outstanding (dataset_id {MONTHLY_DATASET_ID}) ===")
 
-    subheaders = get_date_subheaders(driver)
-    print(f"Date sub-headers found: {subheaders}")
+    current_year, month_subheaders = get_current_year_and_month_subheaders(driver)
+    print(f"Current year (from colspan=2 group header): {current_year}")
+    print(f"Current-year month sub-headers: {month_subheaders}")
 
     row_values = extract_row_values(driver)
     print(f"Row values found: {row_values}")
 
-    # Expected sub-header layout (per the known table structure):
+    # Data row layout (confirmed from the real DOM, 6 <td> after the label):
     # [0] Mar. 31, <FY end year>   -> skip (year-end anchor, not a monthly point)
-    # [1] <date> (previous year)   -> skip (previous calendar year, not current)
-    # [2] <date> (current year, month N-1) -> SCRAPE
-    # [3] <date> (current year, month N)   -> SCRAPE
+    # [1] <value> (previous year, Sep.19)  -> skip (previous calendar year)
+    # [2] <value> (current year, month A)  -> SCRAPE (aligns with month_subheaders[0])
+    # [3] <value> (current year, month B)  -> SCRAPE (aligns with month_subheaders[1])
     # [4] Financial year so far (%) -> skip (growth %, not a value)
     # [5] Y-o-Y (%)                  -> skip (growth %, not a value)
-    if len(subheaders) < 4 or len(row_values) < 4:
-        print("CRITICAL: Could not find the expected 4+ dated/growth columns. Aborting scrape.")
+    if not current_year or len(month_subheaders) < 2 or len(row_values) < 4:
+        print("CRITICAL: Could not resolve the current year and its two dated sub-columns. Aborting scrape.")
         sys.exit(1)
 
-    # The two "current year" dated columns are at index 2 and 3.
+    # The two "current year" dated values are at index 2 and 3 of row_values,
+    # aligned respectively with month_subheaders[0] and month_subheaders[1].
     target_indices = [2, 3]
-    current_year = None
-
-    # Try to resolve the current year from the group header row; fall back
-    # to parsing it from context if that fails.
-    years = get_header_years(driver)
-    print(f"Group header years found: {years}")
-    if years:
-        current_year = years[-1]  # last (rightmost) year group = current year
-    else:
-        print("CRITICAL: Could not determine the current year from group headers. Aborting scrape.")
-        sys.exit(1)
 
     month_items = []
-    for idx in target_indices:
-        date_label = subheaders[idx]  # e.g. 'Aug. 31' or 'Sep. 30'
-        value_raw = row_values[idx]   # e.g. '299201'
+    for pos, idx in enumerate(target_indices):
+        date_label = month_subheaders[pos]  # e.g. 'Aug. 31' or 'Sep. 30'
+        value_raw = row_values[idx]         # e.g. '299201'
 
         month_match = re.match(r"([A-Za-z]{3,})\.?\s*\d{1,2}", date_label)
         if not month_match:
