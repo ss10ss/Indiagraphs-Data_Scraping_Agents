@@ -36,7 +36,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
-          cd dataset-pipelines/Agents
+          cd Agents
           python 408_gold-995-mcx-daily.py
 
       - name: Upload Debug Screenshots
